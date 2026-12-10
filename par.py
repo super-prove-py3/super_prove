@@ -87,6 +87,7 @@ pord_on = False
 sec_sw = False
 sec_options = ''
 pairs = cex_list = []
+undc_init = [] # initial values of the uninitialised latches in the last counterexample
 TERM = 'USL'
 ##last_gasp_time = 10000 -- controls BMC_VER_result time limit
 ##last_gasp_time = 500
@@ -4153,6 +4154,19 @@ def restrict(lst,v=0):
 ##    return ll
 
 
+def cex_frame0_pis():
+    """ Returns the values of the inputs in the first frame of the current counterexample. """
+    import tempfile
+    with tempfile.NamedTemporaryFile(suffix='.cex', delete=False) as f:
+        name = f.name
+    try:
+        abc('write_cex -f %s'%name)
+        with open(name) as f:
+            values = [ t.rsplit('=', 1)[1] for t in f.read().split() if '@0=' in t ]
+    finally:
+        os.unlink(name)
+    return values[:n_pis()]
+
 def unmap_cex():
     """ aig before trim is put in reg-space and after trim in the &space
         Before and after need to have same number of flops in order to do reconcile
@@ -4161,7 +4175,8 @@ def unmap_cex():
         reconcile leaves before aig in reg-space after cex has been updated so cex and aig
         always match
     """
-    global aigs,hist
+    global aigs,hist,undc_init
+    undc_init = []
 ##    print hist
 ##    while not aigs == []:
     if len(hist)==0:
@@ -4179,7 +4194,11 @@ def unmap_cex():
         print(typ, end=' ')
         ps()
         if typ == 'undc':
+            # undc gives each uninitialised latch a new input, read in the first frame.
+            # "undc -c" drops these inputs, so keep their values for the witness.
+            pis = cex_frame0_pis()
             typ2 = aigs_pp('pop') #gets the aig before undc
+            undc_init = pis[n_pis():]
             print(typ2)
             ps()
             run_command('&ps')

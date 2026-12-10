@@ -6,6 +6,7 @@ import tempfile
 import shutil
 from . import redirect
 import optparse
+import pyaig
 
 from contextlib import contextmanager
 
@@ -110,17 +111,152 @@ def temp_filename():
     finally:
         os.unlink(name)
 
+def drop_plain_outputs(aig_filename):
+    """ In AIGER 1.9, the outputs are not properties when the file has bad-state properties.
+        Removes them from a binary AIGER file. """
+
+    with open(aig_filename, 'rb') as f:
+        data = f.read()
+
+    lines = data.split(b'\n', 1)
+    header = lines[0].split()
+    if header[0] != b'aig' or len(header) < 7:
+        return
+    M, I, L, O, A, B = [ int(x) for x in header[1:7] ]
+    C, J, F = ( [ int(x) for x in header[7:10] ] + [0, 0, 0] )[:3]
+    if O == 0 or B == 0:
+        return
+
+    pos = len(lines[0]) + 1
+    def next_line():
+        nonlocal pos
+        end = data.index(b'\n', pos)
+        line = data[pos:end]
+        pos = end + 1
+        return line
+
+    latches = [ next_line() for _ in range(L) ]
+    [ next_line() for _ in range(O) ]
+    rest = [ next_line() for _ in range(B + C) ]
+    justice = [ next_line() for _ in range(J) ]
+    rest += justice + [ next_line() for _ in range(sum( int(n) for n in justice ) + F) ]
+
+    # skip the binary AND gates
+    start = pos
+    for _ in range(2*A):
+        while data[pos] & 0x80:
+            pos += 1
+        pos += 1
+    ands = data[start:pos]
+
+    symbols = data[pos:].split(b'\n')
+    for i, line in enumerate(symbols):
+        if line == b'c':
+            break
+        if line.startswith(b'o'):
+            symbols[i] = None
+    symbols = [ line for line in symbols if line is not None ]
+
+    print('Warning: ignoring %d plain outputs because the file has bad-state properties'%O, file=sys.stderr)
+
+    header[4] = b'0'
+    with open(aig_filename, 'wb') as f:
+        f.write(b' '.join(header) + b'\n' + b''.join( line + b'\n' for line in latches + rest ) + ands + b'\n'.join(symbols))
+
+def aiger_latch_inits(aig_filename):
+    """ Returns the reset value of each latch of an AIGER file: 0, 1, or None when uninitialised. """
+    with open(aig_filename, 'rb') as f:
+        header = f.readline().split()
+        I, L = int(header[2]), int(header[3])
+        if header[0] == b'aag':
+            for i in range(I):
+                f.readline()
+        inits = []
+        for i in range(L):
+            line = f.readline().split()
+            lhs = int(line.pop(0)) if header[0] == b'aag' else 2*(I + 1 + i)
+            init = int(line[1]) if len(line) > 1 else 0
+            inits.append( init if init in (0, 1) else None if init == lhs else init )
+    return inits
+
+def aiger_properties(aig):
+    """ Returns the properties of an AIGER file: its bad-state properties, or its outputs without a bad section. """
+    bad = list( aig.get_po_fanins_by_type(pyaig.AIG.BAD_STATES) )
+    return bad if bad else list( aig.get_po_fanins_by_type(pyaig.AIG.OUTPUT) )
+
+def cex_witness(aig, aig_filename):
+    """ Returns the failing property and the AIGER witness of the current counterexample. """
+
+    cex = pyabc.cex_get()
+    if cex is None:
+        return 0, []
+
+    po = cex.po()
+
+    with temp_filename() as name:
+        pyabc.run_command('write_cex -a %s'%name)
+        with open(name, 'r') as f:
+            witness = [ line.strip() for line in f.read().splitlines() if set(line.strip()) <= set('01x') ]
+    while witness and not witness[-1]:
+        witness.pop()
+
+    # write_cex -a prints 1 for uninitialised latches. Take their values from the counterexample.
+    uninit = [ init is None for init in aiger_latch_inits(aig_filename) ]
+    values = iter(par.undc_init)
+    if witness and len(witness[0]) == len(uninit) and len(par.undc_init) == sum(uninit):
+        witness[0] = ''.join( next(values) if u else w for u, w in zip(uninit, witness[0]) )
+
+    return po, witness
+
+def replays(aig, aig_filename, po, witness):
+    """ Checks that the witness satisfies the constraints and reaches property po. """
+    try:
+        latches = [ int(c) for c in witness[0] ]
+        if any( init is not None and init != v for init, v in zip(aiger_latch_inits(aig_filename), latches) ):
+            return False
+        simulation = pyaig.simulate(aig, latches, [ [ int(c) for c in line ] for line in witness[1:] ])
+        constraints = list( aig.get_po_fanins_by_type(pyaig.AIG.CONSTRAINT) )
+        return all( values[c] == 1 for values in simulation for c in constraints ) and simulation[-1][aiger_properties(aig)[po]] == 1
+    except Exception:
+        return False
+
+def bmc_witness(aig, aig_filename):
+    """ Searches for a counterexample on the original model and returns its witness. """
+    par.read_file_quiet(os.path.basename(aig_filename))
+    pyabc.run_command('bmc3')
+    if pyabc.cex_get() is None:
+        return 0, []
+    par.unmap_cex()
+    return cex_witness(aig, aig_filename)
+
 @contextmanager
-def replace_report_result(write_cex=False, bmc_depth=False):
+def replace_report_result(write_cex=False, bmc_depth=False, aig_filename=None):
     
     def report_result(po, result):
         
         print("REPORT RESULT: ", po, result)
+
+        witness = None
+
+        if write_cex and result == 1 and aig_filename:
+            try:
+                aig = pyaig.read_aiger(aig_filename)
+            except Exception:
+                aig = None
+            if aig:
+                po, witness = cex_witness(aig, aig_filename)
+                # Some engines give no counterexample, for example when the model simplifies to
+                # combinational logic. Others give one that fails to replay.
+                if not replays(aig, aig_filename, po, witness):
+                    po, witness = bmc_witness(aig, aig_filename)
         
         print("%d"%result, file=stdout)
         print("b%d"%po, file=stdout)
 
-        if write_cex:
+        if witness is not None:
+            for line in witness:
+                print(line, file=stdout)
+        elif write_cex:
             with temp_filename() as name:
                 pyabc.run_command('write_cex -a %s'%name)
                 with open(name, 'r') as f:
@@ -185,7 +321,7 @@ def proof_command_wrapper_internal(prooffunc, category_name, command_name, chang
             
         aig_filename = os.path.abspath(args[1])
 
-        with replace_report_result(write_cex=write_cex, bmc_depth=bmc_depth) as old_stdout:
+        with replace_report_result(write_cex=write_cex, bmc_depth=bmc_depth, aig_filename=None if multi else os.path.basename(aig_filename)) as old_stdout:
 
             if options.redirect:
                 pyabc.run_command('/pushredirect %s'%options.redirect)
@@ -199,6 +335,9 @@ def proof_command_wrapper_internal(prooffunc, category_name, command_name, chang
                 basename = os.path.basename( aig_filename )
                 shutil.copyfile(aig_filename, basename)
                 aig_filename = basename
+
+                if not multi:
+                    drop_plain_outputs(aig_filename)
 
                 result = prooffunc(aig_filename, old_stdout)
                 
